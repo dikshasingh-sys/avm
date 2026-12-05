@@ -12,6 +12,7 @@
 #include <immintrin.h>
 #include <string.h>
 
+#include "config/av2_rtcd.h"
 #include "config/avm_dsp_rtcd.h"
 
 #include "avm_dsp/x86/convolve.h"
@@ -21,10 +22,152 @@
 // -----------------------------------------------------------------------------
 // Copy and average
 
+static INLINE __m256i highbd_sr_load_2rows_avx2(const uint16_t *p0,
+                                                const uint16_t *p1,
+                                                int load_8px) {
+  if (load_8px) {
+    return _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)p0)),
+        _mm_loadu_si128((const __m128i *)p1), 1);
+  } else {
+    return _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_loadl_epi64((const __m128i *)p0)),
+        _mm_loadl_epi64((const __m128i *)p1), 1);
+  }
+}
+
+static INLINE void highbd_sr_store_2rows_avx2(
+    const __m256i res_a, const __m256i res_b, const __m256i round_const,
+    const __m128i round_shift, const __m256i clip_pixel, const __m256i zero,
+    uint16_t *dst, int dst_stride, int rem_w) {
+  __m256i a_rnd =
+      _mm256_sra_epi32(_mm256_add_epi32(res_a, round_const), round_shift);
+  if (rem_w > 4) {
+    const __m256i b_rnd =
+        _mm256_sra_epi32(_mm256_add_epi32(res_b, round_const), round_shift);
+    __m256i res = _mm256_packs_epi32(a_rnd, b_rnd);
+    res = _mm256_min_epi16(res, clip_pixel);
+    res = _mm256_max_epi16(res, zero);
+    _mm_storeu_si128((__m128i *)dst, _mm256_castsi256_si128(res));
+    _mm_storeu_si128((__m128i *)(dst + dst_stride),
+                     _mm256_extracti128_si256(res, 1));
+  } else {
+    a_rnd = _mm256_packs_epi32(a_rnd, a_rnd);
+    a_rnd = _mm256_min_epi16(a_rnd, clip_pixel);
+    a_rnd = _mm256_max_epi16(a_rnd, zero);
+    _mm_storel_epi64((__m128i *)dst, _mm256_castsi256_si128(a_rnd));
+    _mm_storel_epi64((__m128i *)(dst + dst_stride),
+                     _mm256_extracti128_si256(a_rnd, 1));
+  }
+}
+
+static void highbd_convolve_y_sr_12tap_avx2(
+    const uint16_t *src, int src_stride, uint16_t *dst, int dst_stride, int w,
+    int h, const InterpFilterParams *filter_params_y, const int subpel_y_qn,
+    int bd) {
+  const uint16_t *const src_ptr = src - 5 * src_stride;
+  __m256i coeffs_y[6];
+  prepare_coeffs_12t(filter_params_y, subpel_y_qn, coeffs_y);
+
+  const __m128i round_shift = _mm_cvtsi32_si128(FILTER_BITS);
+  const __m256i round_const = _mm256_set1_epi32((1 << FILTER_BITS) >> 1);
+  const __m256i clip_pixel = _mm256_set1_epi16((1 << bd) - 1);
+  const __m256i zero = _mm256_setzero_si256();
+
+  for (int j = 0; j < w; j += 8) {
+    const int rem_w = w - j;
+    const int load_8px = (rem_w > 4);
+    const uint16_t *const col_ptr = &src_ptr[j];
+    __m256i s_lo[6], s_hi[6];
+
+    for (int k = 0; k < 5; ++k) {
+      const __m256i r0 = highbd_sr_load_2rows_avx2(
+          col_ptr + (2 * k + 0) * src_stride,
+          col_ptr + (2 * k + 1) * src_stride, load_8px);
+      const __m256i r1 = highbd_sr_load_2rows_avx2(
+          col_ptr + (2 * k + 1) * src_stride,
+          col_ptr + (2 * k + 2) * src_stride, load_8px);
+      s_lo[k] = _mm256_unpacklo_epi16(r0, r1);
+      s_hi[k] = _mm256_unpackhi_epi16(r0, r1);
+    }
+
+    for (int i = 0; i < h; i += 2) {
+      const uint16_t *const data = col_ptr + i * src_stride;
+      const __m256i r10 = highbd_sr_load_2rows_avx2(
+          data + 10 * src_stride, data + 11 * src_stride, load_8px);
+      const __m256i r11 = highbd_sr_load_2rows_avx2(
+          data + 11 * src_stride, data + 12 * src_stride, load_8px);
+      s_lo[5] = _mm256_unpacklo_epi16(r10, r11);
+      s_hi[5] = _mm256_unpackhi_epi16(r10, r11);
+
+      const __m256i res_a = convolve_12tap(s_lo, coeffs_y);
+      const __m256i res_b = load_8px ? convolve_12tap(s_hi, coeffs_y) : res_a;
+      highbd_sr_store_2rows_avx2(res_a, res_b, round_const, round_shift,
+                                 clip_pixel, zero, &dst[i * dst_stride + j],
+                                 dst_stride, rem_w);
+
+      for (int k = 0; k < 5; ++k) {
+        s_lo[k] = s_lo[k + 1];
+        s_hi[k] = s_hi[k + 1];
+      }
+    }
+  }
+}
+
+static void highbd_convolve_y_sr_2tap_avx2(
+    const uint16_t *src, int src_stride, uint16_t *dst, int dst_stride, int w,
+    int h, const InterpFilterParams *filter_params_y, const int subpel_y_qn,
+    int bd) {
+  const __m256i coeffs_y =
+      prepare_coeffs_bilinear(filter_params_y, subpel_y_qn);
+  const __m128i round_shift = _mm_cvtsi32_si128(FILTER_BITS);
+  const __m256i round_const = _mm256_set1_epi32((1 << FILTER_BITS) >> 1);
+  const __m256i clip_pixel = _mm256_set1_epi16((1 << bd) - 1);
+  const __m256i zero = _mm256_setzero_si256();
+
+  for (int j = 0; j < w; j += 8) {
+    const int rem_w = w - j;
+    const int load_8px = (rem_w > 4);
+    for (int i = 0; i < h; i += 2) {
+      const uint16_t *const data = &src[i * src_stride + j];
+      const __m256i r0 =
+          highbd_sr_load_2rows_avx2(data, data + src_stride, load_8px);
+      const __m256i r1 = highbd_sr_load_2rows_avx2(
+          data + src_stride, data + 2 * src_stride, load_8px);
+      const __m256i res_a =
+          _mm256_madd_epi16(_mm256_unpacklo_epi16(r0, r1), coeffs_y);
+      const __m256i res_b =
+          load_8px ? _mm256_madd_epi16(_mm256_unpackhi_epi16(r0, r1), coeffs_y)
+                   : res_a;
+      highbd_sr_store_2rows_avx2(res_a, res_b, round_const, round_shift,
+                                 clip_pixel, zero, &dst[i * dst_stride + j],
+                                 dst_stride, rem_w);
+    }
+  }
+}
+
 void av2_highbd_convolve_y_sr_avx2(const uint16_t *src, int src_stride,
                                    uint16_t *dst, int dst_stride, int w, int h,
                                    const InterpFilterParams *filter_params_y,
                                    const int subpel_y_qn, int bd) {
+  if (filter_params_y->taps != SUBPEL_TAPS) {
+    if (w >= 4 && (w & 3) == 0 && (h & 1) == 0) {
+      if (filter_params_y->taps == 12) {
+        highbd_convolve_y_sr_12tap_avx2(src, src_stride, dst, dst_stride, w, h,
+                                        filter_params_y, subpel_y_qn, bd);
+        return;
+      }
+      if (filter_params_y->taps == 2) {
+        highbd_convolve_y_sr_2tap_avx2(src, src_stride, dst, dst_stride, w, h,
+                                       filter_params_y, subpel_y_qn, bd);
+        return;
+      }
+    }
+    av2_highbd_convolve_y_sr_c(src, src_stride, dst, dst_stride, w, h,
+                               filter_params_y, subpel_y_qn, bd);
+    return;
+  }
+
   int i, j;
   const int fo_vert = filter_params_y->taps / 2 - 1;
   const uint16_t *const src_ptr = src - fo_vert * src_stride;
@@ -321,11 +464,184 @@ void highbd_convolve_x_sr_avx2_loadonly(
   }
 }
 
+static INLINE __m256i highbd_x_sr_round_clip_avx2(
+    __m256i res_even, __m256i res_odd, const __m256i round_const_x,
+    const __m128i round_shift_x, const __m256i round_const_bits,
+    const __m128i round_shift_bits, const __m256i clip_pixel,
+    const __m256i zero) {
+  res_even = _mm256_sra_epi32(_mm256_add_epi32(res_even, round_const_x),
+                              round_shift_x);
+  res_odd =
+      _mm256_sra_epi32(_mm256_add_epi32(res_odd, round_const_x), round_shift_x);
+  res_even = _mm256_sra_epi32(_mm256_add_epi32(res_even, round_const_bits),
+                              round_shift_bits);
+  res_odd = _mm256_sra_epi32(_mm256_add_epi32(res_odd, round_const_bits),
+                             round_shift_bits);
+  __m256i res = _mm256_unpacklo_epi16(_mm256_packs_epi32(res_even, res_even),
+                                      _mm256_packs_epi32(res_odd, res_odd));
+  res = _mm256_min_epi16(res, clip_pixel);
+  return _mm256_max_epi16(res, zero);
+}
+
+static void highbd_convolve_x_sr_12tap_avx2(
+    const uint16_t *src, int src_stride, uint16_t *dst, int dst_stride, int w,
+    int h, const InterpFilterParams *filter_params_x, const int subpel_x_qn,
+    ConvolveParams *conv_params, int bd) {
+  const uint16_t *const src_ptr = src - 5;
+  __m256i coeffs_x[6];
+  prepare_coeffs_12t(filter_params_x, subpel_x_qn, coeffs_x);
+
+  const int bits = FILTER_BITS - conv_params->round_0;
+  const __m256i round_const_x =
+      _mm256_set1_epi32((1 << conv_params->round_0) >> 1);
+  const __m128i round_shift_x = _mm_cvtsi32_si128(conv_params->round_0);
+  const __m256i round_const_bits = _mm256_set1_epi32((1 << bits) >> 1);
+  const __m128i round_shift_bits = _mm_cvtsi32_si128(bits);
+  const __m256i clip_pixel = _mm256_set1_epi16((1 << bd) - 1);
+  const __m256i zero = _mm256_setzero_si256();
+
+  int j = 0;
+  for (; j + 16 <= w; j += 16) {
+    for (int i = 0; i < h; ++i) {
+      const uint16_t *const p = &src_ptr[i * src_stride + j];
+      __m256i s[6];
+      for (int k = 0; k < 6; ++k) {
+        s[k] = _mm256_loadu_si256((const __m256i *)(p + 2 * k));
+      }
+      const __m256i res_even = convolve_12tap(s, coeffs_x);
+      for (int k = 0; k < 6; ++k) {
+        s[k] = _mm256_loadu_si256((const __m256i *)(p + 2 * k + 1));
+      }
+      const __m256i res_odd = convolve_12tap(s, coeffs_x);
+      const __m256i res = highbd_x_sr_round_clip_avx2(
+          res_even, res_odd, round_const_x, round_shift_x, round_const_bits,
+          round_shift_bits, clip_pixel, zero);
+      uint16_t *const d = &dst[i * dst_stride + j];
+      _mm_storeu_si128((__m128i *)d, _mm256_castsi256_si128(res));
+      _mm_storeu_si128((__m128i *)(d + 8), _mm256_extracti128_si256(res, 1));
+    }
+  }
+
+  for (; j < w; j += 8) {
+    const int rem_w = w - j;
+    const int load_8px = (rem_w > 4);
+    for (int i = 0; i < h; i += 2) {
+      const uint16_t *const p0 = &src_ptr[i * src_stride + j];
+      const uint16_t *const p1 = p0 + src_stride;
+      __m256i s[6];
+      for (int k = 0; k < 6; ++k) {
+        s[k] = highbd_sr_load_2rows_avx2(p0 + 2 * k, p1 + 2 * k, load_8px);
+      }
+      const __m256i res_even = convolve_12tap(s, coeffs_x);
+      for (int k = 0; k < 6; ++k) {
+        s[k] =
+            highbd_sr_load_2rows_avx2(p0 + 2 * k + 1, p1 + 2 * k + 1, load_8px);
+      }
+      const __m256i res_odd = convolve_12tap(s, coeffs_x);
+      const __m256i res = highbd_x_sr_round_clip_avx2(
+          res_even, res_odd, round_const_x, round_shift_x, round_const_bits,
+          round_shift_bits, clip_pixel, zero);
+      if (load_8px) {
+        _mm_storeu_si128((__m128i *)&dst[i * dst_stride + j],
+                         _mm256_castsi256_si128(res));
+        _mm_storeu_si128((__m128i *)&dst[(i + 1) * dst_stride + j],
+                         _mm256_extracti128_si256(res, 1));
+      } else {
+        _mm_storel_epi64((__m128i *)&dst[i * dst_stride + j],
+                         _mm256_castsi256_si128(res));
+        _mm_storel_epi64((__m128i *)&dst[(i + 1) * dst_stride + j],
+                         _mm256_extracti128_si256(res, 1));
+      }
+    }
+  }
+}
+
+static void highbd_convolve_x_sr_2tap_avx2(
+    const uint16_t *src, int src_stride, uint16_t *dst, int dst_stride, int w,
+    int h, const InterpFilterParams *filter_params_x, const int subpel_x_qn,
+    ConvolveParams *conv_params, int bd) {
+  const __m256i coeffs_x =
+      prepare_coeffs_bilinear(filter_params_x, subpel_x_qn);
+  const int bits = FILTER_BITS - conv_params->round_0;
+  const __m256i round_const_x =
+      _mm256_set1_epi32((1 << conv_params->round_0) >> 1);
+  const __m128i round_shift_x = _mm_cvtsi32_si128(conv_params->round_0);
+  const __m256i round_const_bits = _mm256_set1_epi32((1 << bits) >> 1);
+  const __m128i round_shift_bits = _mm_cvtsi32_si128(bits);
+  const __m256i clip_pixel = _mm256_set1_epi16((1 << bd) - 1);
+  const __m256i zero = _mm256_setzero_si256();
+
+  int j = 0;
+  for (; j + 16 <= w; j += 16) {
+    for (int i = 0; i < h; ++i) {
+      const uint16_t *const p = &src[i * src_stride + j];
+      const __m256i res_even =
+          _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)p), coeffs_x);
+      const __m256i res_odd = _mm256_madd_epi16(
+          _mm256_loadu_si256((const __m256i *)(p + 1)), coeffs_x);
+      const __m256i res = highbd_x_sr_round_clip_avx2(
+          res_even, res_odd, round_const_x, round_shift_x, round_const_bits,
+          round_shift_bits, clip_pixel, zero);
+      uint16_t *const d = &dst[i * dst_stride + j];
+      _mm_storeu_si128((__m128i *)d, _mm256_castsi256_si128(res));
+      _mm_storeu_si128((__m128i *)(d + 8), _mm256_extracti128_si256(res, 1));
+    }
+  }
+
+  for (; j < w; j += 8) {
+    const int rem_w = w - j;
+    const int load_8px = (rem_w > 4);
+    for (int i = 0; i < h; i += 2) {
+      const uint16_t *const p0 = &src[i * src_stride + j];
+      const uint16_t *const p1 = p0 + src_stride;
+      const __m256i res_even = _mm256_madd_epi16(
+          highbd_sr_load_2rows_avx2(p0, p1, load_8px), coeffs_x);
+      const __m256i res_odd = _mm256_madd_epi16(
+          highbd_sr_load_2rows_avx2(p0 + 1, p1 + 1, load_8px), coeffs_x);
+      const __m256i res = highbd_x_sr_round_clip_avx2(
+          res_even, res_odd, round_const_x, round_shift_x, round_const_bits,
+          round_shift_bits, clip_pixel, zero);
+      if (load_8px) {
+        _mm_storeu_si128((__m128i *)&dst[i * dst_stride + j],
+                         _mm256_castsi256_si128(res));
+        _mm_storeu_si128((__m128i *)&dst[(i + 1) * dst_stride + j],
+                         _mm256_extracti128_si256(res, 1));
+      } else {
+        _mm_storel_epi64((__m128i *)&dst[i * dst_stride + j],
+                         _mm256_castsi256_si128(res));
+        _mm_storel_epi64((__m128i *)&dst[(i + 1) * dst_stride + j],
+                         _mm256_extracti128_si256(res, 1));
+      }
+    }
+  }
+}
+
 void av2_highbd_convolve_x_sr_avx2(const uint16_t *src, int src_stride,
                                    uint16_t *dst, int dst_stride, int w, int h,
                                    const InterpFilterParams *filter_params_x,
                                    const int subpel_x_qn,
                                    ConvolveParams *conv_params, int bd) {
+  if (filter_params_x->taps != SUBPEL_TAPS) {
+    if (w >= 4 && (w & 3) == 0 && (h & 1) == 0 &&
+        conv_params->round_0 <= FILTER_BITS) {
+      if (filter_params_x->taps == 12) {
+        highbd_convolve_x_sr_12tap_avx2(src, src_stride, dst, dst_stride, w, h,
+                                        filter_params_x, subpel_x_qn,
+                                        conv_params, bd);
+        return;
+      }
+      if (filter_params_x->taps == 2) {
+        highbd_convolve_x_sr_2tap_avx2(src, src_stride, dst, dst_stride, w, h,
+                                       filter_params_x, subpel_x_qn,
+                                       conv_params, bd);
+        return;
+      }
+    }
+    av2_highbd_convolve_x_sr_c(src, src_stride, dst, dst_stride, w, h,
+                               filter_params_x, subpel_x_qn, conv_params, bd);
+    return;
+  }
+
   if (w >= 16)
     highbd_convolve_x_sr_avx2_loadonly(src, src_stride, dst, dst_stride, w, h,
                                        filter_params_x, subpel_x_qn,

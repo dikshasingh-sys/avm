@@ -469,49 +469,27 @@ static void highbd_convolve_2d_facade_single(
     const InterpFilterParams *filter_params_y, const int subpel_x_qn,
     const int subpel_y_qn, ConvolveParams *conv_params, int bd,
     int is_intrabc) {
+  (void)is_intrabc;
   const bool need_x = subpel_x_qn != 0;
   const bool need_y = subpel_y_qn != 0;
-  // Filters with taps > 8 are only for encoder side use.
-  const int filter_x_taps_gt8 =
-      (filter_params_x == NULL) ? 0 : ((filter_params_x->taps > 8) ? 1 : 0);
-  const int filter_y_taps_gt8 =
-      (filter_params_y == NULL) ? 0 : ((filter_params_y->taps > 8) ? 1 : 0);
 
   if (!need_x && !need_y) {
     avm_highbd_convolve_copy(src, src_stride, dst, dst_stride, w, h);
   } else if (need_x && !need_y) {
-    // TODO(any): need SIMD for > 8 taps filters
     assert(IMPLIES(is_intrabc, filter_params_x != NULL));
-    if (filter_x_taps_gt8 || filter_y_taps_gt8 || is_intrabc) {
-      av2_highbd_convolve_x_sr_c(src, src_stride, dst, dst_stride, w, h,
-                                 filter_params_x, subpel_x_qn, conv_params, bd);
-
-    } else {
-      av2_highbd_convolve_x_sr(src, src_stride, dst, dst_stride, w, h,
-                               filter_params_x, subpel_x_qn, conv_params, bd);
-    }
+    av2_highbd_convolve_x_sr(src, src_stride, dst, dst_stride, w, h,
+                             filter_params_x, subpel_x_qn, conv_params, bd);
   } else if (!need_x && need_y) {
     assert(IMPLIES(is_intrabc, filter_params_y != NULL));
-    if (filter_x_taps_gt8 || filter_y_taps_gt8 || is_intrabc) {
-      av2_highbd_convolve_y_sr_c(src, src_stride, dst, dst_stride, w, h,
-                                 filter_params_y, subpel_y_qn, bd);
-    } else {
-      av2_highbd_convolve_y_sr(src, src_stride, dst, dst_stride, w, h,
-                               filter_params_y, subpel_y_qn, bd);
-    }
+    av2_highbd_convolve_y_sr(src, src_stride, dst, dst_stride, w, h,
+                             filter_params_y, subpel_y_qn, bd);
   } else {
     assert(need_x && need_y);
     assert(IMPLIES(is_intrabc,
                    filter_params_x != NULL && filter_params_y != NULL));
-    if (filter_x_taps_gt8 || filter_y_taps_gt8 || is_intrabc) {
-      av2_highbd_convolve_2d_sr_c(src, src_stride, dst, dst_stride, w, h,
-                                  filter_params_x, filter_params_y, subpel_x_qn,
-                                  subpel_y_qn, conv_params, bd);
-    } else {
-      av2_highbd_convolve_2d_sr(src, src_stride, dst, dst_stride, w, h,
-                                filter_params_x, filter_params_y, subpel_x_qn,
-                                subpel_y_qn, conv_params, bd);
-    }
+    av2_highbd_convolve_2d_sr(src, src_stride, dst, dst_stride, w, h,
+                              filter_params_x, filter_params_y, subpel_x_qn,
+                              subpel_y_qn, conv_params, bd);
   }
 }
 

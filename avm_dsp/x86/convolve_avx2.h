@@ -619,6 +619,25 @@ static INLINE void prepare_coeffs(const InterpFilterParams *const filter_params,
   coeffs[3] = _mm256_shuffle_epi32(coeff, 0xff);
 }
 
+static INLINE void prepare_coeffs_12t(
+    const InterpFilterParams *const filter_params, const int subpel_q4,
+    __m256i *const coeffs /* [6] */) {
+  const int16_t *filter = av2_get_interp_filter_subpel_kernel(
+      filter_params, subpel_q4 & SUBPEL_MASK);
+
+  const __m128i coeff_lo = _mm_loadu_si128((const __m128i *)filter);
+  const __m128i coeff_hi = _mm_loadl_epi64((const __m128i *)(filter + 8));
+  const __m256i c_lo = _mm256_broadcastsi128_si256(coeff_lo);
+  const __m256i c_hi = _mm256_broadcastsi128_si256(coeff_hi);
+
+  coeffs[0] = _mm256_shuffle_epi32(c_lo, 0x00);
+  coeffs[1] = _mm256_shuffle_epi32(c_lo, 0x55);
+  coeffs[2] = _mm256_shuffle_epi32(c_lo, 0xaa);
+  coeffs[3] = _mm256_shuffle_epi32(c_lo, 0xff);
+  coeffs[4] = _mm256_shuffle_epi32(c_hi, 0x00);
+  coeffs[5] = _mm256_shuffle_epi32(c_hi, 0x55);
+}
+
 static INLINE void prepare_coeffs_4t(
     const InterpFilterParams *const filter_params, const int subpel_q4,
     __m256i *const coeffs /* [4] */) {
@@ -706,6 +725,17 @@ static INLINE __m256i convolve(const __m256i *const s,
                                        _mm256_add_epi32(res_2, res_3));
 
   return res;
+}
+
+static INLINE __m256i convolve_12tap(const __m256i *const s,
+                                     const __m256i *const coeffs) {
+  const __m256i res_01 = _mm256_add_epi32(_mm256_madd_epi16(s[0], coeffs[0]),
+                                          _mm256_madd_epi16(s[1], coeffs[1]));
+  const __m256i res_23 = _mm256_add_epi32(_mm256_madd_epi16(s[2], coeffs[2]),
+                                          _mm256_madd_epi16(s[3], coeffs[3]));
+  const __m256i res_45 = _mm256_add_epi32(_mm256_madd_epi16(s[4], coeffs[4]),
+                                          _mm256_madd_epi16(s[5], coeffs[5]));
+  return _mm256_add_epi32(_mm256_add_epi32(res_01, res_23), res_45);
 }
 
 static INLINE __m256i convolve_4tap(const __m256i *const s,
